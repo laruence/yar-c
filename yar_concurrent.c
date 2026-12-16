@@ -469,6 +469,7 @@ static void yar_cc_on_event(int fd, short events, void *arg) {
                 if (n > 0) {
                     task->out_sent += (uint)n;
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    event_add(&task->ev, NULL);   /* one-shot: re-arm for next writable */
                     return;   /* 等下次可写 */
                 } else if (n < 0 && errno != EINTR) {
                     yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
@@ -497,6 +498,7 @@ static void yar_cc_on_event(int fd, short events, void *arg) {
                                     "server closed connection before header");
                     return;
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    event_add(&task->ev, NULL);   /* one-shot: re-arm for next readable */
                     return;
                 } else if (n < 0 && errno != EINTR) {
                     yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
@@ -544,6 +546,7 @@ static void yar_cc_on_event(int fd, short events, void *arg) {
                                     "server closed connection in body");
                     return;
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    event_add(&task->ev, NULL);   /* one-shot: re-arm for next readable */
                     return;
                 } else if (n < 0 && errno != EINTR) {
                     yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
