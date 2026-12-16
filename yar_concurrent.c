@@ -1,0 +1,374 @@
+/**
+ * Yar - Concurrent RPC Server for PHP, C etc
+ *
+ * Copyright (C) 2012-2012 Xinchen Hui <laruence at gmail dot com>
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+
+#include "event.h"          /* libevent legacy API */
+
+#include "yar_common.h"
+#include "yar_log.h"
+#include "yar_pack.h"
+#include "yar_protocol.h"
+#include "yar_request.h"
+#include "yar_response.h"
+#include "yar_client.h"       /* YAR_CLIENT_NAME */
+#include "yar_concurrent.h"
+
+#define YAR_CC_DEFAULT_TIMEOUT 5
+
+typedef enum {
+    YAR_CC_ST_CONNECTING,
+    YAR_CC_ST_SENDING,
+    YAR_CC_ST_READ_HEADER,
+    YAR_CC_ST_READ_BODY,
+    YAR_CC_ST_DONE
+} yar_cc_state;
+
+struct _yar_concurrent_task {
+    uint                 id;
+    int                  fd;
+    yar_cc_state         state;
+    struct event         ev;
+    struct event         timer_ev;
+    int                  timer_added;
+
+    char                *uri;
+    char                *method;
+    yar_payload          out;        /* 已打包请求字节 */
+    uint                 out_sent;
+
+    char                 header_buf[sizeof(yar_header)];
+    uint                 header_read;
+    char                *body;       /* 接收缓冲(header+body) */
+    uint                 body_alloc;
+    uint                 body_read;
+    uint                 body_len;
+
+    yar_concurrent_cb    callback;
+    void                *userdata;
+    yar_response        *response;
+    int                  failed;
+
+    struct _yar_concurrent_client *cc;
+    struct _yar_concurrent_task *next;
+};
+
+struct _yar_concurrent_client {
+    int                  packager;     /* YAR_PACKAGER_MSGPACK | YAR_PACKAGER_JSON */
+    int                  timeout;      /* 秒,0=默认 */
+    yar_concurrent_task *calls;        /* 在途链表 */
+    int                  pending;      /* 未完成计数 */
+    uint                 next_id;
+    int                  failures;     /* loop 失败累计 */
+    int                  base_inited;  /* event_init 是否由本实例触发 */
+};
+
+/* ---- forward decls(Task 3/4 实现)---- */
+static void yar_cc_on_event(int fd, short events, void *arg);
+static void yar_cc_on_timer(int fd, short events, void *arg);
+
+/* ---- helpers ---- */
+
+static void yar_cc_task_free(yar_concurrent_task *task) {
+    if (!task) return;
+    if (task->fd > 0) {
+        close(task->fd);
+    }
+    /* event_del on never-added events is a no-op in libevent */
+    event_del(&task->ev);
+    event_del(&task->timer_ev);
+    if (task->out.data) {
+        free(task->out.data);
+    }
+    if (task->body) {
+        free(task->body);
+    }
+    if (task->uri) {
+        free(task->uri);
+    }
+    if (task->method) {
+        free(task->method);
+    }
+    if (task->response) {
+        yar_response_free(task->response);
+        free(task->response);
+    }
+    free(task);
+}
+
+void yar_concurrent_destroy(yar_concurrent_client *cc) {
+    yar_concurrent_task *t;
+    if (!cc) return;
+    t = cc->calls;
+    while (t) {
+        yar_concurrent_task *next = t->next;
+        yar_cc_task_free(t);
+        t = next;
+    }
+    free(cc);
+}
+
+yar_concurrent_client * yar_concurrent_init(int timeout) {
+    yar_concurrent_client *cc = calloc(1, sizeof(yar_concurrent_client));
+    if (!cc) {
+        return NULL;
+    }
+    cc->packager = YAR_PACKAGER_MSGPACK;
+    cc->timeout = timeout ? timeout : YAR_CC_DEFAULT_TIMEOUT;
+    /* libevent legacy global base: server.c 在 yar_server_run 里 event_init()。
+     * 客户端独立使用时若尚未 init,在此初始化全局 base。event_init() 可重复
+     * 调用(返回同一个全局 base),故无需判重。 */
+    if (!event_init()) {
+        free(cc);
+        return NULL;
+    }
+    return cc;
+}
+
+int yar_concurrent_set_opt(yar_concurrent_client *cc, yar_concurrent_opt opt, void *val) {
+    if (!cc) return 0;
+    switch (opt) {
+        case YAR_CC_PACKAGER:
+            cc->packager = *(int *)val;
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+uint yar_concurrent_task_id(yar_concurrent_task *task) {
+    return task ? task->id : 0;
+}
+
+/* 解析 uri 成 sockaddr,返回 fd(已设非阻塞)或 -1。
+ * 支持 tcp://host:port、host:port、/path/unix.sock 三种形式(与 yar_client_init 对齐)。 */
+static int yar_cc_resolve(const char *uri, struct sockaddr_storage *sa, socklen_t *sa_len, int *family) {
+    const char *p = uri;
+    char host[1024];
+
+    if (strncasecmp(p, "tcp://", sizeof("tcp://") - 1) == 0) {
+        p += sizeof("tcp://") - 1;
+    }
+
+    if (p[0] == '/') {
+        /* unix socket */
+        struct sockaddr_un *usa = (struct sockaddr_un *)sa;
+        if (strlen(p) >= sizeof(usa->sun_path)) {
+            alog(YAR_ERROR, "unix socket path too long '%s'", p);
+            return -1;
+        }
+        usa->sun_family = AF_UNIX;
+        memcpy(usa->sun_path, p, strlen(p) + 1);
+        *sa_len = SUN_LEN(usa);
+        *family = AF_UNIX;
+        return socket(AF_UNIX, SOCK_STREAM, 0);
+    } else {
+        char *delim;
+        int port, addrtype;
+        struct hostent *hptr;
+        struct sockaddr_in *isa;
+        char *addr;
+        char **addr_list;
+
+        if (!(delim = strchr(p, ':'))) {
+            alog(YAR_ERROR, "port not specified in uri '%s'", uri);
+            return -1;
+        }
+        if ((size_t)(delim - p) >= sizeof(host)) {
+            alog(YAR_ERROR, "host name too long in uri '%s'", uri);
+            return -1;
+        }
+        memcpy(host, p, delim - p);
+        host[delim - p] = '\0';
+        port = atoi(delim + 1);
+
+        if (!(hptr = gethostbyname(host))) {
+            alog(YAR_ERROR, "failed to resolve host '%s'", host);
+            return -1;
+        }
+        yar_copy_unaligned(&addrtype, &hptr->h_addrtype, sizeof(addrtype));
+        if (addrtype != AF_INET) {
+            alog(YAR_ERROR, "only AF_INET supported, got %d", addrtype);
+            return -1;
+        }
+        yar_copy_unaligned(&addr_list, &hptr->h_addr_list, sizeof(addr_list));
+        yar_copy_unaligned(&addr, addr_list, sizeof(addr));
+
+        isa = (struct sockaddr_in *)sa;
+        bzero(isa, sizeof(struct sockaddr_in));
+        isa->sin_family = AF_INET;
+        isa->sin_port = htons(port);
+        memcpy(&isa->sin_addr, addr, sizeof(struct in_addr));
+        *sa_len = sizeof(struct sockaddr_in);
+        *family = AF_INET;
+        return socket(AF_INET, SOCK_STREAM, 0);
+    }
+}
+
+/* 打包请求到 task->out,返回 1 成功 / 0 失败。
+ * 复用现有 yar_request_pack + yar_protocol_render,逻辑与 yar_client_caller 对齐。 */
+static int yar_cc_pack_request(yar_concurrent_task *task, uint num_args, yar_packager *args[]) {
+    yar_request *request;
+    yar_header header = {0};
+    yar_payload payload = {0};
+
+    request = calloc(1, sizeof(yar_request));
+    if (!request) {
+        return 0;
+    }
+    request->id = task->id;
+    request->method = strdup(task->method);
+    request->mlen = strlen(task->method);
+
+    if (num_args) {
+        uint i;
+        yar_packager *arr = yar_pack_start_array(num_args);
+        for (i = 0; i < num_args; i++) {
+            yar_pack_push_packager(arr, args[i]);
+        }
+        yar_request_set_parameters(request, arr);
+        yar_pack_free(arr);
+    }
+
+    if (!yar_request_pack(request, &payload, sizeof(yar_header) + sizeof(YAR_PACKAGER),
+                          (yar_packager_type)task->cc->packager)) {
+        alog(YAR_ERROR, "packing concurrent request failed");
+        yar_request_free(request);
+        free(request);
+        return 0;
+    }
+
+    /* PERSISTENT 固定置 1:通知 server 响应完别主动 RST,客户端自己 close(fd)。
+     * 不跨 call 复用连接(4 层 VIP 打散)。 */
+    yar_protocol_render(&header, task->id, YAR_CLIENT_NAME, NULL,
+                        payload.size - sizeof(yar_header), YAR_PROTOCOL_PERSISTENT);
+    memcpy(payload.data, (char *)&header, sizeof(yar_header));
+    memcpy(payload.data + sizeof(yar_header),
+           task->cc->packager == YAR_PACKAGER_JSON ? YAR_PACKAGER_JSON_TAG : YAR_PACKAGER,
+           sizeof(YAR_PACKAGER));
+
+    yar_request_free(request);
+    free(request);
+
+    task->out = payload;
+    return 1;
+}
+
+/* 把 task 插入 cc 链表头 */
+static void yar_cc_task_link(yar_concurrent_client *cc, yar_concurrent_task *task) {
+    task->next = cc->calls;
+    cc->calls = task;
+    cc->pending++;
+}
+
+yar_concurrent_task * yar_concurrent_call(yar_concurrent_client *cc,
+                                          char *uri, char *method,
+                                          uint num_args, yar_packager *args[],
+                                          yar_concurrent_cb callback,
+                                          void *userdata) {
+    yar_concurrent_task *task;
+    int fd, family = AF_INET;
+    struct sockaddr_storage sa;
+    socklen_t sa_len = 0;
+
+    if (!cc || !uri || !method || !callback) {
+        return NULL;
+    }
+
+    task = calloc(1, sizeof(yar_concurrent_task));
+    if (!task) {
+        return NULL;
+    }
+    task->cc = cc;
+    task->id = ++cc->next_id;
+    task->fd = -1;
+    task->callback = callback;
+    task->userdata = userdata;
+    task->uri = strdup(uri);
+    task->method = strdup(method);
+    if (!task->uri || !task->method) {
+        yar_cc_task_free(task);
+        return NULL;
+    }
+
+    if (!yar_cc_pack_request(task, num_args, args)) {
+        yar_cc_task_free(task);
+        return NULL;
+    }
+
+    fd = yar_cc_resolve(uri, &sa, &sa_len, &family);
+    if (fd == -1) {
+        yar_cc_task_free(task);
+        return NULL;
+    }
+    yar_set_non_blocking(fd);
+
+    /* 非阻塞 connect */
+    if (connect(fd, (struct sockaddr *)&sa, sa_len) == -1) {
+        if (errno != EINPROGRESS) {
+            alog(YAR_ERROR, "concurrent connect failed '%s'", strerror(errno));
+            close(fd);
+            yar_cc_task_free(task);
+            return NULL;
+        }
+    }
+
+    task->fd = fd;
+    task->state = YAR_CC_ST_CONNECTING;
+    yar_cc_task_link(cc, task);
+
+    /* 注册可写事件(等 connect 完成);timer 用 evtimer_set。
+     * 注意:loop 尚未启动时 event_add 仍合法,事件在 event_dispatch 后才触发。 */
+    event_set(&task->ev, fd, EV_WRITE, yar_cc_on_event, task);
+    event_add(&task->ev, NULL);
+    {
+        struct timeval tv;
+        tv.tv_sec = cc->timeout;
+        tv.tv_usec = 0;
+        evtimer_set(&task->timer_ev, yar_cc_on_timer, task);
+        event_add(&task->timer_ev, &tv);
+        task->timer_added = 1;
+    }
+
+    return task;
+}
+
+/* ---- 事件回调(Task 3 实现,先放空壳保证编译)---- */
+static void yar_cc_on_event(int fd, short events, void *arg) {
+    (void)fd; (void)events; (void)arg;
+}
+
+static void yar_cc_on_timer(int fd, short events, void *arg) {
+    (void)fd; (void)events; (void)arg;
+}
