@@ -53,7 +53,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-if [ ! -x ./yar_test_server ] || [ ! -x ./yar_test_client ]; then
+if [ ! -x ./yar_test_server ] || [ ! -x ./yar_test_client ] || [ ! -x ./yar_test_concurrent ]; then
 	echo "error: test binaries missing, run 'make -C tests' first" >&2
 	exit 2
 fi
@@ -177,6 +177,16 @@ step "C concurrent suite (pre-fork daemon)"
 if [ "$HAVE_JSON" = 1 ]; then
 	step "C concurrent suite (pre-fork daemon, JSON packager)"
 	./yar_test_client --uri "tcp://127.0.0.1:$DPORT" --concurrent --packager json || overall=1
+fi
+
+# concurrent-client suite: the real I/O-multiplexing client (one event loop,
+# N non-blocking connections), as opposed to the fork-based test_concurrent above.
+step "C concurrent-client suite (pre-fork daemon)"
+./yar_test_concurrent --uri "tcp://127.0.0.1:$DPORT" || overall=1
+
+if [ "$HAVE_JSON" = 1 ]; then
+	step "C concurrent-client suite (pre-fork daemon, JSON packager)"
+	./yar_test_concurrent --uri "tcp://127.0.0.1:$DPORT" --packager json || overall=1
 fi
 
 if [ -f "$daemon_pid_file" ]; then
