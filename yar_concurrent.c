@@ -393,8 +393,15 @@ static void yar_cc_finalize(yar_concurrent_task *task, int err_code, const char 
     }
 
     if (err_code) {
-        /* 失败:构造带 error 的 response(若尚未 unpack 成功) */
-        if (!task->response) {
+        /* 失败:构造带 error 的 response。若 response 已存在(如 READ_BODY 里
+         * unpack 成功后 id 不匹配、或 unpack 中途失败),其 error/buffer/payload
+         * 字段可能已被填充 —— 直接复用会让 yar_response_set_error 覆盖并泄漏
+         * 旧 error,且把半成品数据交给回调。故整体释放后重新分配一个干净的。 */
+        if (task->response) {
+            yar_response_free(task->response);
+            /* 注意:不 free(task->response) 结构体本身,下面原地复用为干净 response */
+            memset(task->response, 0, sizeof(yar_response));
+        } else {
             task->response = calloc(1, sizeof(yar_response));
         }
         if (task->response) {
@@ -517,6 +524,12 @@ static void yar_cc_on_event(int fd, short events, void *arg) {
                 if (hdr.body_len > YAR_MAX_BODY_SIZE) {
                     yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL,
                                     "response body too large %u", hdr.body_len);
+                    return;
+                }
+                /* body 至少要容纳 8 字节 packager tag,否则后续 tag 校验会越界读 */
+                if (hdr.body_len < sizeof(YAR_PACKAGER)) {
+                    yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL,
+                                    "response body too small %u", hdr.body_len);
                     return;
                 }
                 task->body_len = hdr.body_len;
