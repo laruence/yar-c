@@ -14,6 +14,22 @@ PHP 侧的 `Yar_Concurrent_Client` 基于 `curl_multi` 实现 HTTP 并发,但 C 
 Yar 服务,没有对等物。本设计在 C 库中新增一个**真正的并发 TCP 客户端**:一个 libevent
 event loop 同时驱动 N 个非阻塞连接并行收发。
 
+### 参考实现
+
+内网 kwdt 项目(`git.intra.weibo.com/manage/kwdt`,`master4` 分支)的
+`src/test/kwdt_bench.c` 已有一套成熟的 epoll 并发客户端(`async_check` / `async_collect`),
+状态机与本设计一致:`ASYNC_CONNECTING → ASYNC_SENDING → ASYNC_RECV_HEADER → ASYNC_RECV_BODY`,
+一连接一请求、错误隔离重连、`YAR_PROTOCOL_PERSISTENT` 置 1。本设计吸收其状态机骨架与若干
+实战细节(见下),差异在于:
+
+- **底层**:kwdt 用 epoll(benchmark 工具,轻量直接);本设计用 libevent(server.c 已依赖、
+  跨平台、API 统一)。libevent 默认 level-triggered,与 kwdt 的 LT epoll 语义一致,故 kwdt
+  的 LT 教训同样适用。
+- **连接复用**:kwdt 在同一连接上领下一个请求继续发(它连固定单机 benchmark server,无需
+  打散);本设计一请求一连接(4 层 VIP 打散,见下),**不复用**。
+- **API 形态**:kwdt 是 benchmark 内嵌逻辑(无通用 API);本设计抽出通用 `call`/`loop` API 供
+  业务使用。
+
 ### 关键决策(已与用户确认)
 
 | 维度 | 选择 |
@@ -217,10 +233,20 @@ finalize_*:
 
 要点:
 - `ev` 单事件复用,状态切换时 `event_del` + `event_assign` + `event_add` 重新指定读写。
+- **LT 下避免空转**(吸收自 kwdt):libevent 默认 level-triggered,等响应期间只挂读事件,
+  有数据要发时才加挂写事件;不要一次性常挂 `EV_READ|EV_WRITE`,否则空闲连接持续上报可写、
+  loop 空转烧满一个核。
+- **connect 失败走错误路径**(吸收自 kwdt):`CONNECTING` 状态收到可写后必须
+  `getsockopt(SO_ERROR)` 检查;失败即 `finalize_error`,不能 continue,否则 LT 下 EPOLLERR
+  反复上报、该 task 永不完成、loop 挂死。
 - 超时绝对隔离:某 task 超时只关自己的 fd。
 - EOF / 对端关连接统一走 `finalize_error`,带具体原因(connect failed / lost connection /
   read timeout / unpack failed / body too large)。
 - finalize 后 task 仍挂在链表上,由 `yar_concurrent_destroy` 统一释放(回调里不 free)。
+- **socket 选项**(吸收自 kwdt):`send` 带 `MSG_NOSIGNAL` 防 SIGPIPE;连接建立后设
+  `TCP_NODELAY` 降小包延迟;fd 设 `O_NONBLOCK`。
+- **header 长度护栏**(吸收自 kwdt):`body_len` 上限用 `YAR_MAX_BODY_SIZE`(10M);recv 缓冲
+  起始按 header 大小预分配,超过 1M 才 realloc,避免小响应也 malloc 大块。
 
 ## 错误处理与生命周期
 
