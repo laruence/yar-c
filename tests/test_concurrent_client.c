@@ -264,8 +264,10 @@ static void test_cc_connect_failure_isolation(void) {
         colon = strchr(host_start, ':');
         if (colon) {
             if (strncasecmp(p, "tcp://", 6) != 0) {
-                snprintf(bad_uri, sizeof(bad_uri), "tcp://%.*s1", (int)(colon - host_start), host_start);
+                /* bare host:port -> tcp://host:1 */
+                snprintf(bad_uri, sizeof(bad_uri), "tcp://%.*s:1", (int)(colon - host_start), host_start);
             } else {
+                /* tcp://host:port -> tcp://host:1 */
                 snprintf(bad_uri, sizeof(bad_uri), "%.*s1", (int)(colon - p + 1), p);
             }
         } else {
