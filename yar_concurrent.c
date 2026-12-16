@@ -21,6 +21,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -94,11 +95,11 @@ struct _yar_concurrent_client {
     int                  base_inited;  /* event_init 是否由本实例触发 */
 };
 
-/* ---- forward decls(Task 3/4 实现)---- */
+/* ---- helpers ---- */
+
+/* forward decls:回调实现在文件末尾,call/loop/watch 在前引用 */
 static void yar_cc_on_event(int fd, short events, void *arg);
 static void yar_cc_on_timer(int fd, short events, void *arg);
-
-/* ---- helpers ---- */
 
 static void yar_cc_task_free(yar_concurrent_task *task) {
     if (!task) return;
@@ -364,11 +365,230 @@ yar_concurrent_task * yar_concurrent_call(yar_concurrent_client *cc,
     return task;
 }
 
-/* ---- 事件回调(Task 3 实现,先放空壳保证编译)---- */
-static void yar_cc_on_event(int fd, short events, void *arg) {
-    (void)fd; (void)events; (void)arg;
+int yar_concurrent_loop(yar_concurrent_client *cc) {
+    if (!cc || cc->pending <= 0) {
+        return 0;
+    }
+    cc->failures = 0;
+    event_dispatch();
+    return cc->failures;
+}
+
+/* ---- finalize:收尾一个 task,回调交付,更新 pending/failures ---- */
+static void yar_cc_finalize(yar_concurrent_task *task, int err_code, const char *err_fmt, ...) {
+    yar_concurrent_client *cc = task->cc;
+
+    if (task->state == YAR_CC_ST_DONE) {
+        return;   /* 已 finalize(可能 timer 与 event 同时触发) */
+    }
+
+    event_del(&task->ev);
+    if (task->timer_added) {
+        event_del(&task->timer_ev);
+        task->timer_added = 0;
+    }
+    if (task->fd > 0) {
+        close(task->fd);
+        task->fd = -1;
+    }
+
+    if (err_code) {
+        /* 失败:构造带 error 的 response(若尚未 unpack 成功) */
+        if (!task->response) {
+            task->response = calloc(1, sizeof(yar_response));
+        }
+        if (task->response) {
+            va_list ap;
+            va_start(ap, err_fmt);
+            /* yar_response_set_error 不是 v 版本,先 vsnprintf 到栈再传 */
+            {
+                char buf[256];
+                vsnprintf(buf, sizeof(buf), err_fmt, ap);
+                yar_response_set_error(task->response, err_code, "%s", buf);
+            }
+            va_end(ap);
+        }
+        task->failed = 1;
+        cc->failures++;
+    }
+
+    task->state = YAR_CC_ST_DONE;
+    cc->pending--;
+
+    if (task->callback) {
+        task->callback(task, task->response, task->userdata);
+    }
+
+    /* pending 归零时让 loop 退出(在当前回调返回后) */
+    if (cc->pending <= 0) {
+        event_loopexit(NULL);
+    }
 }
 
 static void yar_cc_on_timer(int fd, short events, void *arg) {
-    (void)fd; (void)events; (void)arg;
+    (void)fd; (void)events;
+    yar_concurrent_task *task = (yar_concurrent_task *)arg;
+    yar_cc_finalize(task, YAR_CC_ERR_TIMEOUT, "concurrent call %u timeout", task->id);
+}
+
+/* LT 下重挂事件:READ 等响应、WRITE 有数据要发 */
+static void yar_cc_watch(yar_concurrent_task *task, short events) {
+    event_del(&task->ev);
+    event_set(&task->ev, task->fd, events, yar_cc_on_event, task);
+    event_add(&task->ev, NULL);
+}
+
+static void yar_cc_on_event(int fd, short events, void *arg) {
+    yar_concurrent_task *task = (yar_concurrent_task *)arg;
+    (void)events;
+
+    switch (task->state) {
+        case YAR_CC_ST_CONNECTING: {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == -1 || err) {
+                yar_cc_finalize(task, YAR_CC_ERR_CONNECT,
+                                "connect failed: %s", strerror(err ? err : errno));
+                return;
+            }
+            /* 关闭 Nagle,降小包延迟 */
+            {
+                int val = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val));
+            }
+            task->state = YAR_CC_ST_SENDING;
+            task->out_sent = 0;
+            yar_cc_watch(task, EV_WRITE);
+            return;
+        }
+
+        case YAR_CC_ST_SENDING: {
+            while (task->out_sent < task->out.size) {
+                ssize_t n = send(fd, task->out.data + task->out_sent,
+                                 task->out.size - task->out_sent, MSG_NOSIGNAL);
+                if (n > 0) {
+                    task->out_sent += (uint)n;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    return;   /* 等下次可写 */
+                } else if (n < 0 && errno != EINTR) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "send failed: %s", strerror(errno));
+                    return;
+                }
+            }
+            /* 发完:请求字节可释放,转读 header */
+            free(task->out.data);
+            task->out.data = NULL;
+            task->out.size = 0;
+            task->header_read = 0;
+            task->state = YAR_CC_ST_READ_HEADER;
+            yar_cc_watch(task, EV_READ);
+            return;
+        }
+
+        case YAR_CC_ST_READ_HEADER: {
+            while (task->header_read < sizeof(yar_header)) {
+                ssize_t n = recv(fd, task->header_buf + task->header_read,
+                                 sizeof(yar_header) - task->header_read, 0);
+                if (n > 0) {
+                    task->header_read += (uint)n;
+                } else if (n == 0) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "server closed connection before header");
+                    return;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    return;
+                } else if (n < 0 && errno != EINTR) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "recv header failed: %s", strerror(errno));
+                    return;
+                }
+            }
+            {
+                yar_header hdr;
+                memcpy(&hdr, task->header_buf, sizeof(yar_header));
+                if (!yar_protocol_parse(&hdr)) {
+                    yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL,
+                                    "bad response header magic");
+                    return;
+                }
+                if (hdr.body_len > YAR_MAX_BODY_SIZE) {
+                    yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL,
+                                    "response body too large %u", hdr.body_len);
+                    return;
+                }
+                task->body_len = hdr.body_len;
+                task->body_alloc = sizeof(yar_header) + hdr.body_len;
+                task->body = malloc(task->body_alloc);
+                if (!task->body) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "out of memory allocating %u bytes", task->body_alloc);
+                    return;
+                }
+                memcpy(task->body, task->header_buf, sizeof(yar_header));
+                task->body_read = sizeof(yar_header);
+                task->state = YAR_CC_ST_READ_BODY;
+                yar_cc_watch(task, EV_READ);
+            }
+            return;
+        }
+
+        case YAR_CC_ST_READ_BODY: {
+            while (task->body_read < task->body_alloc) {
+                ssize_t n = recv(fd, task->body + task->body_read,
+                                 task->body_alloc - task->body_read, 0);
+                if (n > 0) {
+                    task->body_read += (uint)n;
+                } else if (n == 0) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "server closed connection in body");
+                    return;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    return;
+                } else if (n < 0 && errno != EINTR) {
+                    yar_cc_finalize(task, YAR_CC_ERR_NETWORK,
+                                    "recv body failed: %s", strerror(errno));
+                    return;
+                }
+            }
+            /* 校验 packager tag */
+            {
+                char *tag = task->body + sizeof(yar_header);
+                if (task->cc->packager == YAR_PACKAGER_JSON) {
+                    if (strncmp(tag, YAR_PACKAGER_JSON_TAG, sizeof(YAR_PACKAGER_JSON_TAG) - 1) != 0) {
+                        yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL, "response not JSON packager");
+                        return;
+                    }
+                } else if (strncmp(tag, YAR_PACKAGER, sizeof(YAR_PACKAGER) - 1) != 0) {
+                    yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL, "response not msgpack packager");
+                    return;
+                }
+            }
+            /* 解包 */
+            task->response = calloc(1, sizeof(yar_response));
+            if (!task->response) {
+                yar_cc_finalize(task, YAR_CC_ERR_NETWORK, "out of memory for response");
+                return;
+            }
+            if (!yar_response_unpack(task->response, task->body, task->body_read,
+                                     sizeof(yar_header) + sizeof(YAR_PACKAGER),
+                                     (yar_packager_type)task->cc->packager)) {
+                yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL, "unpack response failed");
+                return;
+            }
+            if (task->response->id != (long)task->id) {
+                yar_cc_finalize(task, YAR_CC_ERR_PROTOCOL,
+                                "response id mismatch, expect %u got %ld",
+                                task->id, task->response->id);
+                return;
+            }
+            /* 成功 */
+            task->failed = 0;
+            yar_cc_finalize(task, 0, NULL);
+            return;
+        }
+
+        default:
+            return;
+    }
 }
