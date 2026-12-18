@@ -27,6 +27,7 @@
 #include "yar_protocol.h"
 #include "yar_client.h"
 #include "yar_server.h"
+#include "yar_concurrent.h"
 
 #endif
 /*

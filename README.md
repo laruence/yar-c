@@ -14,6 +14,7 @@ See also: [Yar PHP framework](https://github.com/laruence/yar), [Yar Java framew
 - [How it works](#how-it-works)
 - [Server API](#server-api)
 - [Client API](#client-api)
+- [Concurrent TCP Client](#concurrent-tcp-client)
 - [Parameters and return values](#parameters-and-return-values)
   - [Response helpers (server side)](#response-helpers-server-side)
   - [Reading the response (client side)](#reading-the-response-client-side)
@@ -399,6 +400,111 @@ void yar_client_destroy(yar_client *client);
 ```
 
 Destroy a client instance and free resources.
+
+## Concurrent TCP Client
+
+The synchronous `yar_client` blocks per call — one connection, one round-trip at a
+time. For fan-out across a 4-layer VIP-backed realserver cluster, use the
+concurrent client: a single libevent event loop drives N non-blocking connections
+in parallel. Each registered call opens **its own connection** (one request per
+connection), so a 4-layer load balancer spreads the calls across realservers
+rather than pinning them to one. Connections are not reused across calls — this
+is intentional for dispersion, and is the opposite of the synchronous client's
+`YAR_PERSISTENT_LINK` reuse.
+
+Usage is PHP-`Yar_Concurrent_Client`-shaped: register calls with
+`yar_concurrent_call`, then drive them all with `yar_concurrent_loop`. Success
+**and** failure are reported through the callback; a failing/timed-out call is
+isolated (its callback receives a `response` with non-zero `status` and an error
+message) and does not affect the other in-flight calls.
+
+```c
+#include "yar_concurrent.h"
+
+void on_done(yar_concurrent_task *task, yar_response *resp, void *ud) {
+    if (yar_response_get_status(resp) != 0) {
+        const char *msg; uint len;
+        yar_response_get_error(resp, &msg, &len);
+        fprintf(stderr, "call %u failed: %.*s\n",
+                yar_concurrent_task_id(task), (int)len, msg);
+        return;
+    }
+    /* handle resp->response ... */
+}
+
+int main(void) {
+    yar_concurrent_client *cc = yar_concurrent_init(5); /* 5s per-call timeout */
+    yar_packager *arg;
+    int i;
+
+    for (i = 0; i < 20; i++) {
+        arg = yar_pack_start_string();
+        yar_pack_push_string(arg, "hello", 5);
+        yar_concurrent_call(cc, "tcp://10.0.0.1:9224", "echo", 1, &arg, on_done, NULL);
+        yar_pack_free(arg);
+    }
+
+    int failures = yar_concurrent_loop(cc);   /* drives all calls in parallel */
+    yar_concurrent_destroy(cc);
+    return failures ? 1 : 0;
+}
+```
+
+### yar_concurrent_init
+
+```c
+yar_concurrent_client * yar_concurrent_init(int timeout);
+```
+
+Create a concurrent client. `timeout` is the per-call timeout in seconds (`0` uses
+an internal default of 5). Returns `NULL` only if `event_init()` fails.
+
+### yar_concurrent_set_opt
+
+```c
+int yar_concurrent_set_opt(yar_concurrent_client *cc, yar_concurrent_opt opt, void *val);
+```
+
+Set a whole-client option. Currently `YAR_CC_PACKAGER` (val points to an
+`int` of `YAR_PACKAGER_MSGPACK` or `YAR_PACKAGER_JSON`); the packager is global
+to the client. Returns 1 on success, 0 on unknown option.
+
+### yar_concurrent_call
+
+```c
+yar_concurrent_task * yar_concurrent_call(yar_concurrent_client *cc,
+                                          char *uri, char *method,
+                                          uint num_args, yar_packager *args[],
+                                          yar_concurrent_cb callback,
+                                          void *userdata);
+```
+
+Register a call: pack the request, open a non-blocking TCP connection, and return
+the task immediately. `uri`/`method` are copied internally. Pack/socket failure
+returns `NULL` (no callback fires); once `connect` is in progress, every later
+outcome (success, timeout, error) is delivered through `callback`.
+
+### yar_concurrent_loop
+
+```c
+int yar_concurrent_loop(yar_concurrent_client *cc);
+```
+
+Drive the event loop until every registered call has called back. Returns the
+number of failed calls (0 = all succeeded). Do **not** call `yar_concurrent_call`
+or `yar_concurrent_loop` from inside a callback — register all calls first, then
+loop.
+
+### yar_concurrent_task_id / yar_concurrent_destroy
+
+```c
+uint yar_concurrent_task_id(yar_concurrent_task *task);
+void yar_concurrent_destroy(yar_concurrent_client *cc);
+```
+
+`yar_concurrent_task_id` returns the request id (matches the wire id). `destroy`
+frees the client and all its tasks (including any never-looped); do not free a
+task or response yourself — they are owned by the client and recycled on destroy.
 
 ## Parameters and Return Values
 
